@@ -1,48 +1,56 @@
 require('dotenv').config();
-const express = require('express'), multer = require('multer'), mysql = require('mysql2/promise');
+const express = require('express'), multer = require('multer'), { Pool, types } = require('pg');
 const path = require('path'), crypto = require('crypto');
 const { put, del } = require('@vercel/blob');
 
+// BIGINT / COUNT dari Postgres dikembalikan sebagai string, ubah jadi number
+types.setTypeParser(20, v => parseInt(v, 10));
+
 const app = express();
 
-// ---------- DATABASE (MySQL eksternal) ----------
-const cfg = {
-  host: process.env.DB_HOST || 'localhost',
-  port: +process.env.DB_PORT || 3306,
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASSWORD || '',
-  ...(process.env.DB_SSL === 'true' ? { ssl: { minVersion: 'TLSv1.2', rejectUnauthorized: true } } : {})
-};
-const DBNAME = process.env.DB_NAME || 'bucket_storage';
+// ---------- DATABASE (Neon PostgreSQL) ----------
 let pool;
-const q = async (sql, p = []) => (await pool.query(sql, p))[0];
+const q = async (sql, p = []) => (await pool.query(sql, p)).rows;
 
 async function initDb() {
-  // Coba buat database; di MySQL terkelola biasanya database sudah disediakan, jadi error diabaikan.
-  try {
-    const c = await mysql.createConnection(cfg);
-    await c.query(`CREATE DATABASE IF NOT EXISTS \`${DBNAME}\` CHARACTER SET utf8mb4`);
-    await c.end();
-  } catch (e) { /* abaikan */ }
-  pool = mysql.createPool({ ...cfg, database: DBNAME, waitForConnections: true, connectionLimit: 5 });
-  await q(`CREATE TABLE IF NOT EXISTS buckets(id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(63) NOT NULL UNIQUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB`);
-  await q(`CREATE TABLE IF NOT EXISTS folders(id INT AUTO_INCREMENT PRIMARY KEY, bucket_id INT NOT NULL, name VARCHAR(100) NOT NULL, UNIQUE KEY uq_folder(bucket_id,name), FOREIGN KEY(bucket_id) REFERENCES buckets(id) ON DELETE CASCADE) ENGINE=InnoDB`);
-  await q(`CREATE TABLE IF NOT EXISTS files(id INT AUTO_INCREMENT PRIMARY KEY, bucket_id INT NOT NULL, folder_id INT NULL, name VARCHAR(255) NOT NULL, stored VARCHAR(100) NOT NULL, url VARCHAR(500) NOT NULL, size BIGINT DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, INDEX idx_name(name), FOREIGN KEY(bucket_id) REFERENCES buckets(id) ON DELETE CASCADE, FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE) ENGINE=InnoDB`);
-  try {
-    if (!(await q('SELECT COUNT(*) c FROM buckets'))[0].c) {
-      const seed = {
-        'bucket-akademik': ['Data_Mahasiswa', 'Data_Nilai', 'Kartu_Rencana_Studi', 'Transkrip_Nilai'],
-        'bucket-dosen': ['Data_Dosen', 'RPS', 'Materi_Pengajaran'],
-        'bucket-materi': ['Modul', 'Slide_Presentasi', 'Tugas'],
-        'bucket-administrasi': ['Surat_Masuk', 'Surat_Keluar', 'Laporan'],
-        'bucket-arsip': ['Arsip_2024', 'Arsip_2025', 'Arsip_2026']
-      };
-      for (const [b, fl] of Object.entries(seed)) {
-        const id = (await pool.query('INSERT INTO buckets(name) VALUES(?)', [b]))[0].insertId;
-        for (const f of fl) await q('INSERT INTO folders(bucket_id,name) VALUES(?,?)', [id, f]);
-      }
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL belum diisi.');
+  pool = pool || new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+
+  await q(`CREATE TABLE IF NOT EXISTS buckets(
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(63) NOT NULL UNIQUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+  await q(`CREATE TABLE IF NOT EXISTS folders(
+    id SERIAL PRIMARY KEY,
+    bucket_id INT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE,
+    name VARCHAR(100) NOT NULL,
+    UNIQUE(bucket_id, name))`);
+  await q(`CREATE TABLE IF NOT EXISTS files(
+    id SERIAL PRIMARY KEY,
+    bucket_id INT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE,
+    folder_id INT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    stored VARCHAR(100) NOT NULL,
+    url VARCHAR(500) NOT NULL,
+    size BIGINT DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+  await q('CREATE INDEX IF NOT EXISTS idx_files_name ON files(name)');
+
+  const [{ c }] = await q('SELECT COUNT(*) AS c FROM buckets');
+  if (!c) {
+    const seed = {
+      'bucket-akademik': ['Data_Mahasiswa', 'Data_Nilai', 'Kartu_Rencana_Studi', 'Transkrip_Nilai'],
+      'bucket-dosen': ['Data_Dosen', 'RPS', 'Materi_Pengajaran'],
+      'bucket-materi': ['Modul', 'Slide_Presentasi', 'Tugas'],
+      'bucket-administrasi': ['Surat_Masuk', 'Surat_Keluar', 'Laporan'],
+      'bucket-arsip': ['Arsip_2024', 'Arsip_2025', 'Arsip_2026']
+    };
+    for (const [b, fl] of Object.entries(seed)) {
+      const r = await q('INSERT INTO buckets(name) VALUES($1) ON CONFLICT (name) DO NOTHING RETURNING id', [b]);
+      if (!r.length) continue;
+      for (const f of fl) await q('INSERT INTO folders(bucket_id,name) VALUES($1,$2) ON CONFLICT DO NOTHING', [r[0].id, f]);
     }
-  } catch (e) { if (e.code !== 'ER_DUP_ENTRY') throw e; }
+  }
 }
 let ready;
 const ensureDb = () => ready || (ready = initDb().catch(e => { ready = null; throw e; }));
@@ -63,43 +71,47 @@ app.use('/api', async (req, res, next) => {
   try { await ensureDb(); next(); }
   catch (e) { res.status(500).json({ error: 'Gagal terhubung ke database: ' + e.message }); }
 });
-const wrap = fn => (req, res) => fn(req, res).catch(e => res.status(400).json({ error: e.code === 'ER_DUP_ENTRY' ? 'Nama sudah dipakai.' : e.message }));
+const wrap = fn => (req, res) => fn(req, res).catch(e => res.status(400).json({ error: e.code === '23505' ? 'Nama sudah dipakai.' : e.message }));
 
 // ---------- API ----------
-app.get('/api/buckets', wrap(async (req, res) => res.json(await q(`SELECT b.*, (SELECT COUNT(*) FROM files WHERE bucket_id=b.id) n,
-  (SELECT CAST(IFNULL(SUM(size),0) AS UNSIGNED) FROM files WHERE bucket_id=b.id) size FROM buckets b ORDER BY b.id`))));
+app.get('/api/buckets', wrap(async (req, res) => res.json(await q(`SELECT b.*,
+  (SELECT COUNT(*) FROM files WHERE bucket_id=b.id) AS n,
+  (SELECT COALESCE(SUM(size),0)::bigint FROM files WHERE bucket_id=b.id) AS size
+  FROM buckets b ORDER BY b.id`))));
 
 app.post('/api/buckets', wrap(async (req, res) => {
   const name = (req.body.name || '').trim().toLowerCase().replace(/\s+/g, '-');
   if (!/^[a-z0-9][a-z0-9-]{2,62}$/.test(name)) throw new Error('Nama bucket: 3-63 karakter, huruf kecil, angka, tanda minus.');
-  res.json({ id: (await pool.query('INSERT INTO buckets(name) VALUES(?)', [name]))[0].insertId });
+  const r = await q('INSERT INTO buckets(name) VALUES($1) RETURNING id', [name]);
+  res.json({ id: r[0].id });
 }));
 
 app.delete('/api/buckets/:id', wrap(async (req, res) => {
-  await rmBlobs(await q('SELECT url FROM files WHERE bucket_id=?', [req.params.id]));
-  await q('DELETE FROM buckets WHERE id=?', [req.params.id]); res.json({ ok: true });
+  await rmBlobs(await q('SELECT url FROM files WHERE bucket_id=$1', [req.params.id]));
+  await q('DELETE FROM buckets WHERE id=$1', [req.params.id]); res.json({ ok: true });
 }));
 
 app.get('/api/buckets/:id/items', wrap(async (req, res) => {
   const b = req.params.id, s = (req.query.q || '').trim(), f = req.query.folder ? +req.query.folder : null;
-  if (s) return res.json({ folders: [], files: await q(`SELECT files.*, folders.name folder FROM files LEFT JOIN folders ON folders.id=files.folder_id
-    WHERE files.bucket_id=? AND files.name LIKE ? ORDER BY files.name`, [b, `%${s}%`]) });
+  if (s) return res.json({ folders: [], files: await q(`SELECT files.*, folders.name AS folder FROM files LEFT JOIN folders ON folders.id=files.folder_id
+    WHERE files.bucket_id=$1 AND files.name ILIKE $2 ORDER BY files.name`, [b, `%${s}%`]) });
   res.json({
-    folders: f ? [] : await q('SELECT * FROM folders WHERE bucket_id=? ORDER BY name', [b]),
-    files: f ? await q('SELECT * FROM files WHERE bucket_id=? AND folder_id=? ORDER BY name', [b, f])
-             : await q('SELECT * FROM files WHERE bucket_id=? AND folder_id IS NULL ORDER BY name', [b])
+    folders: f ? [] : await q('SELECT * FROM folders WHERE bucket_id=$1 ORDER BY name', [b]),
+    files: f ? await q('SELECT * FROM files WHERE bucket_id=$1 AND folder_id=$2 ORDER BY name', [b, f])
+             : await q('SELECT * FROM files WHERE bucket_id=$1 AND folder_id IS NULL ORDER BY name', [b])
   });
 }));
 
 app.post('/api/buckets/:id/folders', wrap(async (req, res) => {
   const name = (req.body.name || '').trim().replace(/[^\w\- ]/g, '');
   if (!name) throw new Error('Nama folder tidak valid.');
-  res.json({ id: (await pool.query('INSERT INTO folders(bucket_id,name) VALUES(?,?)', [req.params.id, name]))[0].insertId });
+  const r = await q('INSERT INTO folders(bucket_id,name) VALUES($1,$2) RETURNING id', [req.params.id, name]);
+  res.json({ id: r[0].id });
 }));
 
 app.delete('/api/folders/:id', wrap(async (req, res) => {
-  await rmBlobs(await q('SELECT url FROM files WHERE folder_id=?', [req.params.id]));
-  await q('DELETE FROM folders WHERE id=?', [req.params.id]); res.json({ ok: true });
+  await rmBlobs(await q('SELECT url FROM files WHERE folder_id=$1', [req.params.id]));
+  await q('DELETE FROM folders WHERE id=$1', [req.params.id]); res.json({ ok: true });
 }));
 
 app.post('/api/buckets/:id/upload', upload.array('files', 20), wrap(async (req, res) => {
@@ -107,14 +119,14 @@ app.post('/api/buckets/:id/upload', upload.array('files', 20), wrap(async (req, 
   for (const f of req.files || []) {
     const key = 'uploads/' + crypto.randomUUID() + path.extname(f.originalname).toLowerCase();
     const blob = await put(key, f.buffer, { access: 'public', addRandomSuffix: false, contentType: f.mimetype });
-    await q('INSERT INTO files(bucket_id,folder_id,name,stored,url,size) VALUES(?,?,?,?,?,?)',
+    await q('INSERT INTO files(bucket_id,folder_id,name,stored,url,size) VALUES($1,$2,$3,$4,$5,$6)',
       [req.params.id, folder, Buffer.from(f.originalname, 'latin1').toString('utf8'), key, blob.url, f.size]);
   }
   res.json({ uploaded: (req.files || []).length });
 }));
 
 app.get('/api/files/:id/download', wrap(async (req, res) => {
-  const f = (await q('SELECT * FROM files WHERE id=?', [req.params.id]))[0];
+  const f = (await q('SELECT * FROM files WHERE id=$1', [req.params.id]))[0];
   if (!f) return res.status(404).end();
   const r = await fetch(f.url);
   if (!r.ok) return res.status(502).json({ error: 'File tidak ditemukan di storage.' });
@@ -123,8 +135,8 @@ app.get('/api/files/:id/download', wrap(async (req, res) => {
 }));
 
 app.delete('/api/files/:id', wrap(async (req, res) => {
-  await rmBlobs(await q('SELECT url FROM files WHERE id=?', [req.params.id]));
-  await q('DELETE FROM files WHERE id=?', [req.params.id]); res.json({ ok: true });
+  await rmBlobs(await q('SELECT url FROM files WHERE id=$1', [req.params.id]));
+  await q('DELETE FROM files WHERE id=$1', [req.params.id]); res.json({ ok: true });
 }));
 
 // error handler (mis. file terlalu besar)
