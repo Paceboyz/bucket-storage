@@ -277,10 +277,15 @@ async function delFile(id){
 async function up(files){
   if(!B)return toast('Pilih bucket dulu.',true);
   const fd=new FormData();[...files].forEach(f=>fd.append('files',f));
-  const r=await fetch(`/api/buckets/${B}/upload${F?'?folder='+F:''}`,{method:'POST',body:fd});
-  const j=await r.json().catch(()=>({}));
-  if(!j.uploaded)toast('Tidak ada file diunggah. Format yang diizinkan: PDF, DOCX, XLSX, JPG.',true);
-  else toast(`${j.uploaded} file berhasil diunggah`);
+  try{
+    const r=await fetch(`/api/buckets/${B}/upload${F?'?folder='+F:''}`,{method:'POST',body:fd});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok)toast(j.error||'Upload gagal (HTTP '+r.status+')',true);
+    else if(!j.uploaded)toast('Tidak ada file diunggah. Format yang diizinkan: PDF, DOCX, XLSX, JPG.',true);
+    else toast(`${j.uploaded} file berhasil diunggah`);
+  }catch(e){
+    toast('Upload gagal: '+e.message,true);
+  }
   load();loadBuckets();
 }
 
